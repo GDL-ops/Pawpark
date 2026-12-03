@@ -830,13 +830,20 @@ function defaultFeedingText(dog) {
   return L.join("\n");
 }
 
+// Última estancia anterior (por fecha de entrada) con indicaciones de comida capturadas.
+function lastStayWithFeeding(dog, current) {
+  return (dog?.hotelStays || [])
+    .filter(st => st.id !== current?.id && (st.feeding || "").trim() && (!current?.checkIn || !st.checkIn || st.checkIn <= current.checkIn))
+    .sort((a, b) => (b.checkIn || "").localeCompare(a.checkIn || ""))[0] || null;
+}
+
 function newHotelStay(dog) {
   return {
     id: mkId(), checkIn: todayYMD(), checkOut: "", notes: "", incidents: [],
     total: "", deposit: "", paid: false, cage: "", camera: "",
     nightlyRate: dog && hotelRateFor(dog).rate != null ? String(hotelRateFor(dog).rate) : "", rateAuto: true, extras: [],
     belongings: Object.fromEntries(BELONGINGS.map(b => [b.id, { checked:false, desc:"" }])),
-    feeding: dog ? defaultFeedingText(dog) : "",
+    feeding: dog ? (lastStayWithFeeding(dog)?.feeding || defaultFeedingText(dog)) : "",
     vetName: dog?.emergencyVet || "", vetPhone: dog?.emergencyVetPhone || "",
     emergencyName: dog?.owner || "", emergencyPhone: dog?.phone || "",
   };
@@ -1203,7 +1210,7 @@ function HotelStayForm({ dogs, initialDog, initialStay, onSave, onCancel, dark }
   const setBel = (id, k, v) => setStay(s => ({ ...s, belongings: { ...s.belongings, [id]: { ...s.belongings[id], [k]: v } } }));
   const pickDog = d => {
     setDogId(d.id); setQuery("");
-    setStay(s => { const r = hotelRateFor(d, stayNights(s)).rate; return { ...s, nightlyRate: (s.rateAuto !== false || !hasRate(s)) && r != null ? String(r) : s.nightlyRate, rateAuto: r != null ? (s.rateAuto !== false || !hasRate(s)) : false, feeding: s.feeding || defaultFeedingText(d), vetName: s.vetName || d.emergencyVet || "", vetPhone: s.vetPhone || d.emergencyVetPhone || "", emergencyName: s.emergencyName || d.owner || "", emergencyPhone: s.emergencyPhone || d.phone || "" }; });
+    setStay(s => { const r = hotelRateFor(d, stayNights(s)).rate; return { ...s, nightlyRate: (s.rateAuto !== false || !hasRate(s)) && r != null ? String(r) : s.nightlyRate, rateAuto: r != null ? (s.rateAuto !== false || !hasRate(s)) : false, feeding: s.feeding || lastStayWithFeeding(d, s)?.feeding || defaultFeedingText(d), vetName: s.vetName || d.emergencyVet || "", vetPhone: s.vetPhone || d.emergencyVetPhone || "", emergencyName: s.emergencyName || d.owner || "", emergencyPhone: s.emergencyPhone || d.phone || "" }; });
   };
   const matches = query.trim() ? dogs.filter(d => [d.name, d.owner, d.breed].some(f => normTxt(f).includes(normTxt(query)))).sort((a, b) => (a.noExpediente ? 1 : 0) - (b.noExpediente ? 1 : 0)).slice(0, 10) : [];
   const nights = stayNights(stay);
@@ -1341,7 +1348,20 @@ function HotelStayForm({ dogs, initialDog, initialStay, onSave, onCancel, dark }
         <div style={box}>
           <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:8 }}>
             {secT("INDICACIONES COMIDA Y MEDICAMENTOS")}
-            {dog && <button type="button" onClick={() => set("feeding", defaultFeedingText(dog))} style={{ padding:"3px 9px", borderRadius:7, border:"1px solid " + t.bord, background:t.surf, color:t.text3, fontSize:11, fontWeight:700, cursor:"pointer" }}>↺ Tomar del expediente</button>}
+            {dog && (() => {
+              const prev = lastStayWithFeeding(dog, stay);
+              const btn = { padding:"3px 9px", borderRadius:7, border:"1px solid " + t.bord, background:t.surf, color:t.text3, fontSize:11, fontWeight:700, cursor:"pointer" };
+              return (
+                <div style={{ display:"flex", gap:6, flexWrap:"wrap", justifyContent:"flex-end" }}>
+                  <button type="button" disabled={!prev} title={prev ? "Copiar de la estancia del " + fmtDMY(prev.checkIn) : "No hay estancias anteriores con indicaciones"}
+                    onClick={() => prev && set("feeding", prev.feeding)}
+                    style={{ ...btn, border:"1px solid " + (prev ? t.acc : t.bord), background: prev ? t.accBg : t.surf, color: prev ? t.accD : t.text3, opacity: prev ? 1 : 0.5, cursor: prev ? "pointer" : "default" }}>
+                    ↺ Estancia anterior{prev ? " (" + fmtShortDate(prev.checkIn) + ")" : ""}
+                  </button>
+                  <button type="button" onClick={() => set("feeding", defaultFeedingText(dog))} style={btn}>↺ Tomar del expediente</button>
+                </div>
+              );
+            })()}
           </div>
           <textarea value={stay.feeding || ""} onChange={e => set("feeding", e.target.value)} rows={6} placeholder="Alimento, porciones, horarios, medicamentos y dosis..." style={{ ...inp(dark, false), resize:"vertical", fontFamily:"inherit", lineHeight:1.5, fontSize:15, fontWeight:700 }} />
         </div>
