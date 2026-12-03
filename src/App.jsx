@@ -923,7 +923,7 @@ function PrintStayButton({ dog, stay, small }) {
 
 // ---- HOTEL: jaulas, disponibilidad y acomodo --------------------------------
 // Jaulas 1–28 (15–28 están arriba: de preferencia para perritos pequeños y medianos), 8 jaulas nuevas + lugares especiales.
-const CAMERA_ROOMS = [1, 4, 8, 13, 14];
+const CAMERA_ROOMS = [4, 8, 13, 14, 16];
 const UPPER_FROM = 15;
 const HOTEL_ROOMS = [
   ...Array.from({ length:28 }, (_, i) => { const n = i + 1; return { id:String(n), label:String(n), camera:CAMERA_ROOMS.includes(n), upper:n >= UPPER_FROM, special:false }; }),
@@ -963,8 +963,8 @@ function suggestRoom(all, range, dog, wantsCamera, excludeId) {
   const lower = free.filter(r => !r.upper), upper = free.filter(r => r.upper);
   const big = BIG_SIZES.has(dogSize(dog?.weight)?.label);
   const order = wantsCamera
-    ? [...lower.filter(r => r.camera)]
-    : [...lower.filter(r => !r.camera), ...lower.filter(r => r.camera), ...upper];
+    ? [...lower.filter(r => r.camera), ...upper.filter(r => r.camera)]
+    : [...lower.filter(r => !r.camera), ...lower.filter(r => r.camera), ...upper.filter(r => !r.camera), ...upper.filter(r => r.camera)];
   return order[0] || null;
 }
 const fmtShortDate = ds => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(ds || ""); return m ? (+m[3]) + " " + MONTHS_ES[+m[2] - 1].slice(0, 3).toLowerCase() : ""; };
