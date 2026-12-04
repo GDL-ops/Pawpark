@@ -713,7 +713,7 @@ function StayCard({ stay, dog, onDelete, onChange, currentUser, readOnly, dark }
           <span style={{ fontSize:20 }}>🏨</span>
           <div>
             <div style={{ color:"white", fontWeight:800, fontSize:15 }}>{dog.name}{stay.cancelled && <span style={{ marginLeft:8, background:"#DC2626", color:"white", borderRadius:99, padding:"1px 8px", fontSize:10, fontWeight:800 }}>CANCELADA</span>}</div>
-            <div style={{ color:"#AACC71", fontSize:12 }}>{stay.checkIn && stay.checkOut ? fmtDMY(stay.checkIn) + " al " + fmtDMY(stay.checkOut) : fmtDMY(stay.checkIn || stay.checkOut) || "Fechas pendientes"}{stayNights(stay) != null ? " · " + stayNights(stay) + " noche" + (stayNights(stay) !== 1 ? "s" : "") : ""}{stay.cage ? " · " + roomLabel(stay.cage) : ""}</div>
+            <div style={{ color:"#AACC71", fontSize:12 }}>{stay.checkIn && stay.checkOut ? fmtDMY(stay.checkIn) + " al " + fmtDMY(stay.checkOut) : fmtDMY(stay.checkIn || stay.checkOut) || "Fechas pendientes"}{stayNights(stay) != null ? " · " + stayNights(stay) + " noche" + (stayNights(stay) !== 1 ? "s" : "") : ""}{stay.cage ? " · " + stayRoomsText(stay) : ""}</div>
           </div>
         </div>
         <div style={{ display:"flex", gap:8, alignItems:"center" }}>
@@ -856,7 +856,7 @@ function staySheetBody(dog, stay) {
   const estancia = [
     stay.checkIn || stay.checkOut ? fmtDMY(stay.checkIn) + " al " + fmtDMY(stay.checkOut) : "",
     n != null ? n + (n === 1 ? " noche" : " noches") : "",
-    roomLabel(stay.cage),
+    stayRoomsText(stay),
   ].filter(Boolean).join(" · ");
   const rows = BELONGINGS.map(b => {
     const it = stay.belongings?.[b.id] || {};
@@ -954,12 +954,48 @@ const stayEnd = s => { const out = realOut(s); return out && out > s.checkIn ? o
 const isGone = (s, today = todayYMD()) => !s.cancelled && (s.checkedOut ?? (!!s.checkOut && s.checkOut < today));
 // Hermanos que comparten jaula: marcados como "comparten" o con las mismas fechas de entrada y salida.
 const sharesCage = (a, b) => !!(a.shareCage || b.shareCage) || (a.checkIn === b.checkIn && (a.checkOut || "") === (b.checkOut || ""));
-const cageClash = (all, stay) => { const r = roomOf(stay.cage); return r && !r.special && !stay.cancelled ? roomOccupants(all, r.id, stay, stay.id).filter(o => !sharesCage(stay, o.stay)) : []; };
 const staysOverlap = (a, b) => !!(a.checkIn && b.checkIn) && a.checkIn < stayEnd(b) && b.checkIn < stayEnd(a);
-// Estancias que ocupan la jaula en esas fechas (sin contar la estancia que se está editando).
-function roomOccupants(all, roomId, range, excludeId) {
-  return all.filter(({ stay }) => stay.id !== excludeId && !stay.cancelled && roomOf(stay.cage)?.id === roomId && staysOverlap(stay, range));
+// Cambios de habitación dentro de una estancia: stay.roomMoves = [{ id, from:"2026-12-28", cage:"3" }].
+// stay.cage es la habitación desde la entrada; cada cambio aplica desde su fecha (ese día ya duerme en la nueva).
+const validMoves = stay => (stay.roomMoves || [])
+  .filter(m => m.from && m.cage && m.from > (stay.checkIn || "") && (!realOut(stay) || m.from < realOut(stay)))
+  .sort((a, b) => a.from.localeCompare(b.from));
+function staySegments(stay) {
+  const segs = []; let start = stay.checkIn, cage = stay.cage, prev = null;
+  for (const m of validMoves(stay)) {
+    segs.push({ cage, prev, checkIn:start, checkOut:m.from, next:m.cage, last:false });
+    prev = cage; start = m.from; cage = m.cage;
+  }
+  segs.push({ cage, prev, checkIn:start, checkOut:realOut(stay) || "", next:null, last:true });
+  return segs;
 }
+const shortRoom = cage => roomOf(cage)?.short || roomOf(cage)?.label || cage || "?";
+// Texto de habitaciones: "Jaula 8" o "Jaula 8 (23–28 dic) · Jaula 3 (28 dic–1 ene)".
+function stayRoomsText(stay) {
+  const segs = staySegments(stay);
+  if (segs.length === 1) return roomLabel(stay.cage);
+  return segs.map(sg => (roomLabel(sg.cage) || "Sin jaula") + " (" + fmtShortDate(sg.checkIn) + "–" + (fmtShortDate(sg.checkOut) || "…") + ")").join(" · ");
+}
+// Estancias que ocupan la jaula en esas fechas (sin contar la estancia que se está editando). Incluye el tramo (seg).
+function roomOccupants(all, roomId, range, excludeId) {
+  const out = [];
+  for (const o of all) {
+    const { stay } = o;
+    if (stay.id === excludeId || stay.cancelled) continue;
+    const seg = staySegments(stay).find(sg => roomOf(sg.cage)?.id === roomId && staysOverlap(sg, range));
+    if (seg) out.push({ ...o, seg });
+  }
+  return out;
+}
+const cageClash = (all, stay) => {
+  if (stay.cancelled) return [];
+  const seen = new Set(), out = [];
+  for (const sg of staySegments(stay)) {
+    const r = roomOf(sg.cage); if (!r || r.special) continue;
+    for (const o of roomOccupants(all, r.id, sg, stay.id)) if (!sharesCage(stay, o.stay) && !seen.has(o.stay.id)) { seen.add(o.stay.id); out.push({ ...o, room:r }); }
+  }
+  return out;
+};
 function freeRooms(all, range, excludeId) {
   return HOTEL_ROOMS.filter(r => !r.special && roomOccupants(all, r.id, range, excludeId).length === 0);
 }
@@ -968,20 +1004,26 @@ function freeRooms(all, range, excludeId) {
 function suggestRoom(all, range, dog, wantsCamera, excludeId) {
   const free = freeRooms(all, range, excludeId);
   const lower = free.filter(r => !r.upper), upper = free.filter(r => r.upper);
-  const big = BIG_SIZES.has(dogSize(dog?.weight)?.label);
   const order = wantsCamera
     ? [...lower.filter(r => r.camera), ...upper.filter(r => r.camera)]
     : [...lower.filter(r => !r.camera), ...lower.filter(r => r.camera), ...upper.filter(r => !r.camera), ...upper.filter(r => r.camera)];
   return order[0] || null;
 }
 const fmtShortDate = ds => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(ds || ""); return m ? (+m[3]) + " " + MONTHS_ES[+m[2] - 1].slice(0, 3).toLowerCase() : ""; };
-// Quién está en cada jaula un día (incluye a los que salen o llegan ese día).
 // Estancia presente en algún día del rango (incluye los días de llegada y de salida).
 const inRange = (stay, from, to = from) => !stay.cancelled && !!stay.checkIn && stay.checkIn <= to && (!realOut(stay) || realOut(stay) >= from);
+// Tramo presente en el rango: el día del cambio ya cuenta en la habitación nueva; el último tramo incluye el día de salida.
+const segPresent = (sg, from, to = from) => !!sg.checkIn && sg.checkIn <= to && (sg.last ? (!sg.checkOut || sg.checkOut >= from) : sg.checkOut > from);
+// Quién está en cada jaula un día o rango (incluye a los que salen o llegan ese día).
 function roomsOnDay(all, from, to = from) {
-  return HOTEL_ROOMS.map(r => ({ room:r, occ: all.filter(({ stay }) => roomOf(stay.cage)?.id === r.id && inRange(stay, from, to)).sort((a, b) => (a.stay.checkIn || "").localeCompare(b.stay.checkIn || "")) }));
+  const byRoom = Object.fromEntries(HOTEL_ROOMS.map(r => [r.id, []]));
+  for (const o of all) {
+    if (o.stay.cancelled || !o.stay.checkIn) continue;
+    for (const sg of staySegments(o.stay)) { const r = roomOf(sg.cage); if (r && segPresent(sg, from, to)) byRoom[r.id].push({ ...o, seg:sg }); }
+  }
+  return HOTEL_ROOMS.map(r => ({ room:r, occ: byRoom[r.id].sort((a, b) => (a.seg.checkIn || "").localeCompare(b.seg.checkIn || "")) }));
 }
-const unassignedOnDay = (all, from, to = from) => all.filter(({ stay }) => !roomOf(stay.cage) && inRange(stay, from, to));
+const unassignedOnDay = (all, from, to = from) => all.filter(({ stay }) => !stay.cancelled && !!stay.checkIn && staySegments(stay).some(sg => !roomOf(sg.cage) && segPresent(sg, from, to)));
 const fmtRangeTitle = (from, to) => {
   const p = ds => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(ds) || []; return { d:+m[3], m:MONTHS_ES[+m[2] - 1]?.toLowerCase(), y:m[1] }; };
   const a = p(from), b = p(to);
@@ -999,9 +1041,12 @@ function acomodoHtml(all, from, to = from) {
   const one = ({ dog }) => '<span class="n">' + escHtml(dog.name) + '</span>' + (dog.breed ? ' <span class="br">' + escHtml(dog.breed.toLowerCase()) + '</span>' : '');
   const together = occ => occ.every((o, i) => i === 0 || sharesCage(occ[0].stay, o.stay));
   const who = occ => together(occ) ? occ.map(one).join('<span class="sep"> - </span>') : occ.map(one).join('<br>');
-  const dates = (occ, key) => together(occ) ? [...new Set(occ.map(({ stay }) => fmtShortDate(stay[key])).filter(Boolean))].join(" / ") : occ.map(({ stay }) => fmtShortDate(stay[key]) || "—").join("<br>");
-  const salida = occ => dates(occ, "checkOut");
-  const entrada = occ => dates(occ, "checkIn");
+  const dates = (occ, fn) => together(occ) ? [...new Set(occ.map(fn).filter(Boolean))].join(" / ") : occ.map(o => fn(o) || "—").join("<br>");
+  // Si cambia de habitación: entrada "28 dic ← 8" y salida "28 dic → 3".
+  const segIn = o => fmtShortDate(o.seg.checkIn) + (o.seg.prev ? " ← " + shortRoom(o.seg.prev) : "");
+  const segOut = o => o.seg.last ? fmtShortDate(o.stay.checkOut) : fmtShortDate(o.seg.checkOut) + " → " + shortRoom(o.seg.next);
+  const salida = occ => dates(occ, segOut);
+  const entrada = occ => dates(occ, segIn);
   const body = rows.map(({ room, occ }) =>
     (room.id === String(UPPER_FROM) ? '<tr><td colspan="' + (to && to !== from ? 5 : 4) + '" class="sec">ARRIBA (jaulas ' + UPPER_FROM + '–28)</td></tr>' : '') +
     (room.id === "n1" ? '<tr><td colspan="' + (to && to !== from ? 5 : 4) + '" class="sec">JAULAS NUEVAS</td></tr>' : '') +
@@ -1009,7 +1054,7 @@ function acomodoHtml(all, from, to = from) {
     '<tr class="' + (occ.length ? 'occ' : '') + '"><td class="dog">' + who(occ) + '</td><td class="c">' + (room.special || room.extra ? '<b>' + room.label.toUpperCase() + '</b>' : room.label) + '</td><td class="c' + (room.camera ? ' cam' : '') + '">' + (room.special ? '' : room.camera ? 'CON CÁMARA' : 'SIN CÁMARA') + '</td>' + (isRange ? '<td class="c">' + entrada(occ) + '</td>' : '') + '<td class="c">' + salida(occ) + '</td></tr>'
   ).join("");
   const un = unassignedOnDay(all, from, to);
-  const total = rows.reduce((n, r) => n + r.occ.length, 0) + un.length;
+  const total = new Set([...rows.flatMap(r => r.occ.map(o => o.stay.id)), ...un.map(o => o.stay.id)]).size;
   return '<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Acomodo hotel ' + escHtml(dateTitle) + '</title><style>' +
     '@page{size:A4 portrait;margin:7mm}*{box-sizing:border-box}' +
     'body{margin:0;font-family:Arial,Helvetica,sans-serif;color:#111;-webkit-print-color-adjust:exact;print-color-adjust:exact}' +
@@ -1042,9 +1087,12 @@ function printHtml(html) {
 }
 
 // Selector de jaula dentro del formulario de estancia.
-function RoomPicker({ all, stay, dog, onPick, onCamera, dark }) {
+function RoomPicker({ all, stay, dog, onPick, onCamera, onMoves, dark }) {
   const t = getT(dark);
-  const range = { checkIn: stay.checkIn, checkOut: stay.checkOut };
+  const moves = (stay.roomMoves || []).slice().sort((a, b) => (a.from || "").localeCompare(b.from || ""));
+  const firstMove = moves.find(m => m.from && m.from > (stay.checkIn || ""));
+  // La jaula principal es la de la entrada hasta el primer cambio de habitación.
+  const range = { checkIn: stay.checkIn, checkOut: firstMove ? firstMove.from : stay.checkOut };
   const ready = !!stay.checkIn;
   const free = ready ? freeRooms(all, range, stay.id) : [];
   const freeLower = free.filter(r => !r.upper), freeCam = free.filter(r => r.camera);
@@ -1113,8 +1161,59 @@ function RoomPicker({ all, stay, dog, onPick, onCamera, dark }) {
           <div style={{ fontSize:10, fontWeight:800, color:t.text3, letterSpacing:"0.06em" }}>JAULAS NUEVAS</div>
           <div style={{ display:"flex", flexWrap:"wrap", gap:5 }}>{HOTEL_ROOMS.filter(r => r.extra).map(cell)}</div>
           <div style={{ display:"flex", flexWrap:"wrap", gap:5 }}>{HOTEL_ROOMS.filter(r => r.special).map(cell)}</div>
+          {onMoves && <RoomMoves all={all} stay={stay} dog={dog} moves={moves} onMoves={onMoves} dark={dark} />}
         </>
       )}
+    </div>
+  );
+}
+
+// Cambios de habitación durante la estancia: "desde el 28 dic pasa a la jaula 3".
+function RoomMoves({ all, stay, dog, moves, onMoves, dark }) {
+  const t = getT(dark);
+  const out = stay.checkOut || "";
+  const segEnd = i => moves[i + 1]?.from || out;
+  const add = () => {
+    const last = moves[moves.length - 1]?.from || stay.checkIn;
+    let from = addDayYMD(last);
+    if (out && from >= out) from = last;
+    onMoves([...moves, { id: mkId(), from, cage: "" }]);
+  };
+  const upd = (id, k, v) => onMoves(moves.map(m => m.id === id ? { ...m, [k]: v } : m));
+  const del = id => onMoves(moves.filter(m => m.id !== id));
+  const sel = { padding:"6px 8px", borderRadius:8, border:"1.5px solid " + t.bord, background:t.surf, color:t.text, fontSize:12 };
+  return (
+    <div style={{ borderTop:"1px dashed " + t.bord, paddingTop:10, display:"flex", flexDirection:"column", gap:8 }}>
+      <div style={{ fontSize:10, fontWeight:800, color:t.text3, letterSpacing:"0.06em" }}>CAMBIOS DE HABITACIÓN DURANTE LA ESTANCIA</div>
+      {moves.length > 0 && <div style={{ fontSize:12, color:t.text2 }}>Del {fmtShortDate(stay.checkIn)} al {fmtShortDate(moves[0].from) || "…"}: <b>{roomLabel(stay.cage) || "sin jaula"}</b></div>}
+      {moves.map((m, i) => {
+        const bad = !m.from || m.from <= stay.checkIn || (out && m.from >= out) || (i > 0 && m.from <= moves[i - 1].from);
+        const range = { checkIn: m.from, checkOut: segEnd(i) };
+        const occ = m.cage && !bad ? roomOccupants(all, roomOf(m.cage)?.id, range, stay.id).filter(o => !sharesCage(stay, o.stay)) : [];
+        const sug = !bad ? suggestRoom(all, range, dog, !!stay.wantsCamera, stay.id) : null;
+        return (
+          <div key={m.id} style={{ display:"flex", flexWrap:"wrap", alignItems:"center", gap:7, padding:"8px 10px", borderRadius:10, background: occ.length || bad ? "#FEF2F2" : t.surf2, border:"1px solid " + (occ.length || bad ? "#FECACA" : t.bord) }}>
+            <span style={{ fontSize:12, fontWeight:700, color:t.text2 }}>Desde el</span>
+            <input type="date" value={m.from} min={addDayYMD(stay.checkIn)} max={out || undefined} onChange={e => upd(m.id, "from", e.target.value)} style={sel} />
+            <span style={{ fontSize:12, fontWeight:700, color:t.text2 }}>pasa a</span>
+            <select value={roomOf(m.cage)?.id || ""} onChange={e => upd(m.id, "cage", e.target.value)} style={{ ...sel, fontWeight:700 }}>
+              <option value="">Elegir jaula…</option>
+              {HOTEL_ROOMS.map(r => { const busy = !bad && roomOccupants(all, r.id, range, stay.id).filter(o => !sharesCage(stay, o.stay)); return (
+                <option key={r.id} value={r.id}>{roomLabel(r.id)}{r.camera ? " 📷" : ""}{r.upper ? " (arriba)" : ""}{busy && busy.length ? " — ocupada: " + busy.map(o => o.dog.name).join(", ") : ""}</option>
+              ); })}
+            </select>
+            <span style={{ fontSize:11, color:t.text3 }}>hasta el {fmtShortDate(segEnd(i)) || "…"}</span>
+            {sug && sug.id !== roomOf(m.cage)?.id && <button type="button" onClick={() => upd(m.id, "cage", sug.id)} style={{ padding:"4px 9px", borderRadius:7, border:"1px solid " + t.acc, background:t.accBg, color:t.accD, fontSize:11, fontWeight:800, cursor:"pointer" }}>Sugerida: {shortRoom(sug.id)}</button>}
+            <button type="button" onClick={() => del(m.id)} title="Quitar cambio" style={{ marginLeft:"auto", padding:"3px 8px", borderRadius:7, border:"1px solid #FECACA", background:"#FEF2F2", color:"#EF4444", fontSize:11, fontWeight:800, cursor:"pointer" }}>✕</button>
+            {bad && <div style={{ width:"100%", fontSize:11, fontWeight:700, color:"#B91C1C" }}>La fecha del cambio debe estar entre la entrada y la salida{i > 0 ? ", y después del cambio anterior" : ""}.</div>}
+            {occ.length > 0 && <div style={{ width:"100%", fontSize:11, fontWeight:700, color:"#B91C1C" }}>⚠ {roomLabel(m.cage)} está ocupada por {occ.map(o => o.dog.name + " (" + fmtShortDate(o.seg.checkIn) + "–" + fmtShortDate(o.seg.checkOut) + ")").join(", ")}</div>}
+          </div>
+        );
+      })}
+      <button type="button" onClick={add} disabled={!stay.checkIn || !stay.checkOut || !stay.cage} title={!stay.cage ? "Primero elige la jaula de entrada" : !stay.checkOut ? "Captura la fecha de salida" : ""}
+        style={{ alignSelf:"flex-start", padding:"6px 12px", borderRadius:8, border:"1px dashed #7C3AED", background:"#F5F3FF", color:"#6D28D9", fontSize:12, fontWeight:800, cursor:"pointer", opacity: !stay.checkIn || !stay.checkOut || !stay.cage ? 0.5 : 1 }}>
+        ⇄ Cambiar de habitación en ciertas fechas
+      </button>
     </div>
   );
 }
@@ -1175,19 +1274,21 @@ function AcomodoView({ all, dark, onEdit }) {
                 {room.id === String(UPPER_FROM) && <tr><td colSpan={isRange ? 5 : 4} style={{ ...td, background:t.surf2, fontSize:10, fontWeight:800, color:t.text3, letterSpacing:"0.08em", textAlign:"center", padding:"4px" }}>ARRIBA (JAULAS {UPPER_FROM}–28) · DE PREFERENCIA PEQUEÑOS Y MEDIANOS</td></tr>}
                 {room.id === "n1" && <tr><td colSpan={isRange ? 5 : 4} style={{ ...td, background:t.surf2, fontSize:10, fontWeight:800, color:t.text3, letterSpacing:"0.08em", textAlign:"center", padding:"4px" }}>JAULAS NUEVAS</td></tr>}
                 {room.id === "vet" && <tr><td colSpan={isRange ? 5 : 4} style={{ ...td, background:t.surf2, fontSize:10, fontWeight:800, color:t.text3, letterSpacing:"0.08em", textAlign:"center", padding:"4px" }}>OTROS</td></tr>}
-                <tr style={{ background: occ.some((o, i) => occ.some((o2, j) => j !== i && !sharesCage(o.stay, o2.stay) && staysOverlap(o.stay, o2.stay))) ? "#FEF2F2" : occ.length ? (dark ? "#14301F" : "#F3F9EC") : "transparent" }}>
-                  <td style={td}>{occ.map(({ dog, stay }) => (
-                    <div key={stay.id} onClick={() => onEdit(dog, stay)} style={{ display:"flex", alignItems:"center", gap:7, cursor:"pointer", padding:"1px 0" }}>
+                <tr style={{ background: occ.some((o, i) => occ.some((o2, j) => j !== i && !sharesCage(o.stay, o2.stay) && staysOverlap(o.seg, o2.seg))) ? "#FEF2F2" : occ.length ? (dark ? "#14301F" : "#F3F9EC") : "transparent" }}>
+                  <td style={td}>{occ.map(({ dog, stay, seg }) => (
+                    <div key={stay.id + seg.checkIn} onClick={() => onEdit(dog, stay)} style={{ display:"flex", alignItems:"center", gap:7, cursor:"pointer", padding:"1px 0" }}>
                       <DogAvatar dog={dog} size={22} /><b>{dog.name}</b>{dog.noExpediente && <span style={{ background:"#F97316", color:"white", borderRadius:99, padding:"0 6px", fontSize:9, fontWeight:800 }}>SIN EXPEDIENTE</span>}
                       {dog.breed && <span style={{ fontSize:11, color:t.text3 }}>{dog.breed}</span>}
                       {!isRange && stay.checkOut === day && <span style={{ fontSize:10, fontWeight:800, color:"#C2410C" }}>SALE HOY</span>}
                       {!isRange && stay.checkIn === day && <span style={{ fontSize:10, fontWeight:800, color:"#15803D" }}>LLEGA HOY</span>}
+                      {seg.prev && <span style={{ fontSize:10, fontWeight:800, color:"#7C3AED" }}>VIENE DE {shortRoom(seg.prev)} ({fmtShortDate(seg.checkIn)})</span>}
+                      {!seg.last && <span style={{ fontSize:10, fontWeight:800, color:"#7C3AED" }}>PASA A {shortRoom(seg.next)} ({fmtShortDate(seg.checkOut)})</span>}
                     </div>
                   ))}</td>
                   <td style={{ ...td, textAlign:"center", fontWeight:800 }}>{room.label}</td>
                   <td style={{ ...td, textAlign:"center", fontSize:12, fontWeight: room.camera ? 800 : 500, color: room.camera ? "#2563EB" : t.text3 }}>{room.special ? "" : room.camera ? "📷 Con cámara" : "Sin cámara"}</td>
-                  {isRange && <td style={{ ...td, textAlign:"center", fontSize:12 }}>{occ.map(({ stay }) => <div key={stay.id}>{fmtShortDate(stay.checkIn)}</div>)}</td>}
-                  <td style={{ ...td, textAlign:"center", fontSize:12 }}>{occ.map(({ stay }) => <div key={stay.id}>{fmtShortDate(stay.checkOut)}</div>)}</td>
+                  {isRange && <td style={{ ...td, textAlign:"center", fontSize:12 }}>{occ.map(({ stay, seg }) => <div key={stay.id + seg.checkIn}>{fmtShortDate(seg.checkIn)}{seg.prev ? " ← " + shortRoom(seg.prev) : ""}</div>)}</td>}
+                  <td style={{ ...td, textAlign:"center", fontSize:12 }}>{occ.map(({ stay, seg }) => <div key={stay.id + seg.checkIn}>{seg.last ? fmtShortDate(stay.checkOut) : fmtShortDate(seg.checkOut) + " → " + shortRoom(seg.next)}</div>)}</td>
                 </tr>
               </Fragment>
             ))}
@@ -1228,13 +1329,14 @@ function HotelStayForm({ dogs, initialDog, initialStay, onSave, onCancel, dark }
     if (!stay.checkIn) { alert("Captura la fecha de entrada"); return; }
     if (stay.checkOut && stay.checkOut < stay.checkIn) { alert("La fecha de salida es antes de la entrada"); return; }
     const allStays = dogs.flatMap(d => (d.hotelStays || []).map(st => ({ dog:d, stay:st })));
-    const r = roomOf(stay.cage);
-    const clash = cageClash(allStays, stay);
-    if (clash.length && !confirm(roomLabel(r.id) + " ya está ocupada por " + clash.map(o => o.dog.name).join(", ") + " en esas fechas. ¿Guardar de todos modos?")) return;
+    const clean = { ...eff, roomMoves: (eff.roomMoves || []).filter(m => m.from && m.cage) };
+    if (validMoves(clean).length !== clean.roomMoves.length) { alert("Revisa los cambios de habitación: la fecha de cada cambio debe estar entre la entrada y la salida."); return; }
+    const clash = cageClash(allStays, clean);
+    if (clash.length && !confirm(clash.map(o => roomLabel(o.room.id) + " ya está ocupada por " + o.dog.name).join("\n") + "\nen esas fechas. ¿Guardar de todos modos?")) return;
     setSaving(true);
-    const ok = await onSave(dog, eff, initialDog && initialDog.id !== dog.id ? initialDog : null);
+    const ok = await onSave(dog, clean, initialDog && initialDog.id !== dog.id ? initialDog : null);
     setSaving(false);
-    if (ok && andPrint) printStaySheet(dog, eff);
+    if (ok && andPrint) printStaySheet(dog, clean);
   };
   const box = { background:t.surf2, border:"1px solid " + t.bord, borderRadius:13, padding:"14px 16px", display:"flex", flexDirection:"column", gap:11 };
   const secT = txt => <div style={{ fontSize:11, fontWeight:800, color:t.accD, letterSpacing:"0.07em" }}>{txt}</div>;
@@ -1276,7 +1378,7 @@ function HotelStayForm({ dogs, initialDog, initialStay, onSave, onCancel, dark }
             <div><Lbl dark={dark}>NO. NOCHES</Lbl><div style={{ ...inp(dark, true), color:t.text, fontWeight:800 }}>{nights ?? "—"}</div></div>
           </div>
           <RoomPicker dark={dark} all={dogs.flatMap(d => (d.hotelStays || []).map(st => ({ dog:d, stay:st })))} stay={stay} dog={dog}
-            onPick={(id, share) => setStay(s => ({ ...s, cage: id, shareCage: !!share }))} onCamera={v => set("wantsCamera", v)} />
+            onPick={(id, share) => setStay(s => ({ ...s, cage: id, shareCage: !!share }))} onCamera={v => set("wantsCamera", v)} onMoves={v => set("roomMoves", v)} />
           {/* Precio */}
           <div style={{ background:t.surf, border:"1px solid " + t.bord, borderRadius:11, padding:"12px 13px", display:"flex", flexDirection:"column", gap:10 }}>
             <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))", gap:11, alignItems:"end" }}>
@@ -1773,7 +1875,7 @@ function HotelPanel({ dogs, dark, onOpenDog }) {
                     <td style={td}>{stay.deposit ? fmtMoney(money(stay.deposit)) : ""}</td>
                     <td style={{ ...td, fontWeight:800, color: stay.paid || rest === 0 ? "#15803D" : "#DC2626" }}>{stay.total ? fmtMoney(rest) : "—"}</td>
                     <td style={td} onClick={e => e.stopPropagation()}><input type="checkbox" checked={!!stay.paid} onChange={e => saveStay(dog, { ...stay, paid: e.target.checked })} style={{ width:18, height:18, cursor:"pointer" }} /></td>
-                    <td style={td}>{(() => { const r = roomOf(stay.cage); const clash = cageClash(all, stay); const mates = r && !r.special && !stay.cancelled ? roomOccupants(all, r.id, stay, stay.id).filter(o => sharesCage(stay, o.stay)) : []; return <span title={clash.length ? "Choca con " + clash.map(o => o.dog.name).join(", ") : mates.length ? "Comparte con " + mates.map(o => o.dog.name).join(", ") : ""} style={{ fontWeight:800, color: clash.length ? "#DC2626" : t.text }}>{clash.length ? "⚠ " : ""}{r ? r.label : (stay.cage || "")}{mates.length ? " 👥" : ""}{r?.upper ? <span style={{ fontSize:9, color:t.text3, fontWeight:700 }}> arriba</span> : null}</span>; })()}</td>
+                    <td style={td}>{(() => { const r = roomOf(stay.cage); const clash = cageClash(all, stay); const mates = r && !r.special && !stay.cancelled ? roomOccupants(all, r.id, stay, stay.id).filter(o => sharesCage(stay, o.stay)) : []; return <span title={clash.length ? "Choca con " + clash.map(o => o.dog.name).join(", ") : mates.length ? "Comparte con " + mates.map(o => o.dog.name).join(", ") : ""} style={{ fontWeight:800, color: clash.length ? "#DC2626" : t.text }}>{clash.length ? "⚠ " : ""}{r ? r.label : (stay.cage || "")}{validMoves(stay).map(m => <span key={m.id || m.from} title={"Desde el " + fmtDMY(m.from)} style={{ color:"#7C3AED" }}> → {shortRoom(m.cage)}</span>)}{mates.length ? " 👥" : ""}{r?.upper ? <span style={{ fontSize:9, color:t.text3, fontWeight:700 }}> arriba</span> : null}</span>; })()}</td>
                     <td style={td}>{(() => { const r = roomOf(stay.cage); return r && !r.special ? <span style={{ fontSize:12, fontWeight: r.camera ? 800 : 500, color: r.camera ? "#2563EB" : t.text3 }}>{r.camera ? "📷 Con" : "Sin"}</span> : (stay.camera || ""); })()}{stay.wantsCamera && !roomOf(stay.cage)?.camera ? <div style={{ fontSize:9, color:"#DC2626", fontWeight:800 }}>pidió cámara</div> : null}</td>
                     <td style={{ ...td, whiteSpace:"normal", minWidth:200, maxWidth:320, textAlign:"left", fontSize:12 }}>{stay.notes || ""}</td>
                     <td style={{ ...td, whiteSpace:"nowrap" }} onClick={e => e.stopPropagation()}>
